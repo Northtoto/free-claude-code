@@ -1,6 +1,8 @@
 """Re-exports default upstream base URLs from the config provider catalog."""
 
 from config.provider_catalog import (
+    AZURE_FOUNDRY_DEFAULT_BASE,
+    CLAUDE_WEB_DEFAULT_BASE,
     DEEPSEEK_ANTHROPIC_DEFAULT_BASE,
     DEEPSEEK_DEFAULT_BASE,
     KIMI_DEFAULT_BASE,
@@ -11,9 +13,12 @@ from config.provider_catalog import (
     OPENCODE_DEFAULT_BASE,
     OPENROUTER_DEFAULT_BASE,
     WAFER_DEFAULT_BASE,
+    ZAI_DEFAULT_BASE,
 )
 
 __all__ = (
+    "AZURE_FOUNDRY_DEFAULT_BASE",
+    "CLAUDE_WEB_DEFAULT_BASE",
     "DEEPSEEK_ANTHROPIC_DEFAULT_BASE",
     "DEEPSEEK_DEFAULT_BASE",
     "KIMI_DEFAULT_BASE",
@@ -24,4 +29,5 @@ __all__ = (
     "OPENCODE_DEFAULT_BASE",
     "OPENROUTER_DEFAULT_BASE",
     "WAFER_DEFAULT_BASE",
+    "ZAI_DEFAULT_BASE",
 )

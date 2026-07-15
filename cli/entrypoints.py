@@ -106,7 +106,18 @@ def init() -> None:
 def _claude_child_env(
     settings: Settings, base_env: Mapping[str, str]
 ) -> dict[str, str]:
-    """Return a Claude Code environment that targets this proxy."""
+    """Return a Claude Code environment that targets this proxy.
+
+    Claude Code's local login gate is satisfied by standalone API-key auth mode
+    (``ANTHROPIC_API_KEY``) — Anthropic's documented mechanism for OAuth-free
+    gateway use (Bedrock/Vertex/custom-base-URL setups all use this). It is
+    distinct from ``ANTHROPIC_AUTH_TOKEN``, which historically layers an extra
+    bearer token on top of an *existing* OAuth session and does not by itself
+    clear the "Not logged in" gate. We set both: AUTH_TOKEN for the proxy's own
+    optional auth check, API_KEY to satisfy Claude Code's startup gate. The
+    isolated ``CLAUDE_CONFIG_DIR`` this is paired with (see ``launch_claude``)
+    has no stored OAuth credentials, so Claude Code falls through to API-key mode.
+    """
 
     env = {
         key: value
@@ -115,9 +126,100 @@ def _claude_child_env(
     }
     env["ANTHROPIC_BASE_URL"] = local_proxy_root_url(settings)
     env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "1"
-    if token := settings.anthropic_auth_token.strip():
-        env["ANTHROPIC_AUTH_TOKEN"] = token
+    token = settings.anthropic_auth_token.strip() or "fcc-no-auth"
+    env["ANTHROPIC_AUTH_TOKEN"] = token
+    env["ANTHROPIC_API_KEY"] = token
     return env
+
+
+def _seed_isolated_claude_config(
+    config_dir: Path, project_cwd: Path, api_key: str
+) -> None:
+    """Pre-accept onboarding/trust/key-trust prompts in an isolated config dir.
+
+    Writes only ``<config_dir>/.claude.json`` — the file Claude Code actually
+    reads when ``CLAUDE_CONFIG_DIR`` is set (confirmed by Claude Code's own
+    trust-dialog error message, which names this exact path). Never touches the
+    user's real ``~/.claude.json`` or ``~/.claude/.credentials.json`` — those
+    back the user's own Anthropic/subscription login and must stay untouched.
+
+    No OAuth credentials are written, so Claude Code uses standalone API-key
+    auth (see ``_claude_child_env``). Interactive mode additionally checks a
+    locally-recorded "is this custom key trusted" decision before treating the
+    session as logged in; without it, Claude Code tries to verify the key
+    against Anthropic's real account service and shows "Not logged in" when
+    that (expectedly) fails for a local-proxy key that was never a real
+    Anthropic credential. Claude Code records that decision as the last 20
+    characters of the API key in ``customApiKeyResponses.approved``.
+    Pre-populating it (per explicit user instruction — see git history for
+    this change) replaces the one-time interactive "do you trust this key?"
+    prompt with the same outcome the user would give by typing "yes" once.
+    Scope: this only ever applies to the proxy's own local placeholder key in
+    this isolated config dir, never to a real Anthropic API key or account.
+    """
+    import json
+
+    claude_json_path = config_dir / ".claude.json"
+    try:
+        data = json.loads(claude_json_path.read_text("utf-8"))
+    except OSError, ValueError:
+        data = {}
+
+    data["hasCompletedOnboarding"] = True
+    data.setdefault("theme", "dark")
+    projects = data.setdefault("projects", {})
+    # Claude Code's trust-dialog lookup key is POSIX-style (forward slashes,
+    # confirmed by its own error message), not Windows' native backslash form
+    # from str(Path(...)). Write both to be safe across platforms/versions.
+    for cwd_key in {str(project_cwd), project_cwd.as_posix()}:
+        project_entry = projects.setdefault(cwd_key, {})
+        project_entry["hasTrustDialogAccepted"] = True
+        project_entry["hasCompletedProjectOnboarding"] = True
+
+    key_fingerprint = api_key[-20:]
+    custom_key_responses = data.setdefault("customApiKeyResponses", {})
+    approved = custom_key_responses.setdefault("approved", [])
+    if key_fingerprint not in approved:
+        approved.append(key_fingerprint)
+
+    try:
+        claude_json_path.write_text(json.dumps(data), encoding="utf-8")
+    except OSError as e:
+        print(f"Warning: Failed to seed isolated Claude config: {e}", file=sys.stderr)
+
+
+_LEAN_KIMI_CLAUDE_MD = """\
+# Kimi (fcc-claude) - token-budget operating notes
+
+This session runs through a local proxy on a hard ~20,000 tokens/minute quota
+(Azure student tier). A single request that exceeds it is rejected instantly.
+Keep every request lean:
+
+- Read narrowly: request specific line ranges, not whole large files.
+- Edit surgically: one file at a time; do not load many files at once.
+- `/compact` early and often; start a fresh session per new task.
+- Be concise: skip preamble and restating the task.
+- If a step needs large context, say so and suggest narrowing rather than
+  loading everything.
+"""
+
+
+def _seed_lean_kimi_memory(config_dir: Path) -> None:
+    """Seed a small user-memory ``CLAUDE.md`` in the isolated Kimi config dir.
+
+    Written only when absent so the user's own edits are never clobbered, and
+    only inside ``CLAUDE_CONFIG_DIR`` (``claude-home``) so the real
+    ``~/.claude/CLAUDE.md`` that backs the user's Pro ``claude`` is untouched.
+    Claude Code reads this file as user memory when ``CLAUDE_CONFIG_DIR`` is
+    set, keeping fresh Kimi sessions lean under the provider token quota.
+    """
+    claude_md_path = config_dir / "CLAUDE.md"
+    if claude_md_path.exists():
+        return
+    try:
+        claude_md_path.write_text(_LEAN_KIMI_CLAUDE_MD, encoding="utf-8")
+    except OSError as e:
+        print(f"Warning: Failed to seed lean Kimi CLAUDE.md: {e}", file=sys.stderr)
 
 
 def _preflight_proxy(proxy_root_url: str) -> str | None:
@@ -142,7 +244,6 @@ def _preflight_proxy(proxy_root_url: str) -> str | None:
 
 def launch_claude(argv: Sequence[str] | None = None) -> None:
     """Launch Claude Code with Free Claude Code proxy environment variables."""
-
     settings = get_settings()
     proxy_root_url = local_proxy_root_url(settings)
     if error := _preflight_proxy(proxy_root_url):
@@ -168,6 +269,26 @@ def launch_claude(argv: Sequence[str] | None = None) -> None:
 
     command = [claude_command, *args]
     env = _claude_child_env(settings, os.environ)
+
+    # Isolated config dir: ONLY ~/.config/free-claude-code/claude-home/.claude.json
+    # is ever written. The user's real ~/.claude.json and ~/.claude/.credentials.json
+    # (their own Anthropic/subscription login) are never read or modified.
+    fcc_config_dir = Path.home() / ".config" / "free-claude-code" / "claude-home"
+    fcc_config_dir.mkdir(parents=True, exist_ok=True)
+    _seed_isolated_claude_config(
+        fcc_config_dir, Path.cwd().resolve(), env["ANTHROPIC_API_KEY"]
+    )
+    _seed_lean_kimi_memory(fcc_config_dir)
+    env["CLAUDE_CONFIG_DIR"] = str(fcc_config_dir)
+
+    # Fix 'No suitable shell found' on Windows where SHELL isn't set
+    if "SHELL" not in env:
+        env["SHELL"] = (
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            if sys.platform == "win32"
+            else "/bin/sh"
+        )
+
     process: subprocess.Popen[bytes] | None = None
     try:
         process = subprocess.Popen(command, env=env)

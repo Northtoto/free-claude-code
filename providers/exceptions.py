@@ -111,3 +111,14 @@ class ServiceUnavailableError(ProviderError):
 
 class ModelListResponseError(ServiceUnavailableError):
     """Raised when a provider model-list response cannot be parsed safely."""
+
+
+class RequestTooLargeError(InvalidRequestError):
+    """Raised when a single request cannot fit the provider token budget window.
+
+    Distinct class name (not ``InvalidRequestError``) so its specific,
+    actionable message reaches the user verbatim instead of a generic string.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)

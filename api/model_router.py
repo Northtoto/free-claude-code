@@ -1,16 +1,48 @@
 """Model routing for Claude-compatible requests."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
+from typing import Any
 
 from loguru import logger
 
 from config.provider_ids import SUPPORTED_PROVIDER_IDS
 from config.settings import Settings
+from core.anthropic.content import extract_text_from_content
 
 from .gateway_model_ids import decode_gateway_model_id
 from .models.anthropic import MessagesRequest, TokenCountRequest
+
+
+def normalize_request_system_messages(request: Any) -> None:
+    """Extract any system messages from the messages list and merge them into the top-level system field.
+
+    This ensures that the messages list only contains user and assistant roles,
+    which is required by upstream APIs (like Anthropic and OpenAI).
+    """
+    system_parts: list[str] = []
+
+    # 1. Extract existing top-level system prompt
+    if request.system:
+        text = extract_text_from_content(request.system)
+        if text.strip():
+            system_parts.append(text)
+
+    # 2. Extract system messages from the messages list
+    cleaned_messages = []
+    for msg in request.messages:
+        if getattr(msg, "role", None) == "system":
+            text = extract_text_from_content(msg.content)
+            if text.strip():
+                system_parts.append(text)
+        else:
+            cleaned_messages.append(msg)
+
+    # 3. Update the request object
+    if system_parts:
+        request.system = "\n\n".join(system_parts)
+    else:
+        request.system = None
+    request.messages = cleaned_messages
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +144,7 @@ class ModelRouter:
         resolved = self.resolve(request.model)
         routed = request.model_copy(deep=True)
         routed.model = resolved.provider_model
+        normalize_request_system_messages(routed)
         return RoutedMessagesRequest(request=routed, resolved=resolved)
 
     def resolve_token_count_request(
@@ -122,4 +155,5 @@ class ModelRouter:
         routed = request.model_copy(
             update={"model": resolved.provider_model}, deep=True
         )
+        normalize_request_system_messages(routed)
         return RoutedTokenCountRequest(request=routed, resolved=resolved)

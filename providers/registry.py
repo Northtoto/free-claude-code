@@ -86,6 +86,24 @@ def _create_opencode(config: ProviderConfig, _settings: Settings) -> BaseProvide
     return OpenCodeProvider(config)
 
 
+def _create_zai(config: ProviderConfig, _settings: Settings) -> BaseProvider:
+    from providers.zai import ZaiProvider
+
+    return ZaiProvider(config)
+
+
+def _create_azure_foundry(config: ProviderConfig, _settings: Settings) -> BaseProvider:
+    from providers.azure_foundry import AzureFoundryProvider
+
+    return AzureFoundryProvider(config)
+
+
+def _create_claude_web(config: ProviderConfig, settings: Settings) -> BaseProvider:
+    from providers.claude_web import ClaudeWebProvider
+
+    return ClaudeWebProvider(config, settings=settings)
+
+
 PROVIDER_FACTORIES: dict[str, ProviderFactory] = {
     "nvidia_nim": _create_nvidia_nim,
     "open_router": _create_open_router,
@@ -96,6 +114,9 @@ PROVIDER_FACTORIES: dict[str, ProviderFactory] = {
     "kimi": _create_kimi,
     "wafer": _create_wafer,
     "opencode": _create_opencode,
+    "zai": _create_zai,
+    "azure_foundry": _create_azure_foundry,
+    "claude_web": _create_claude_web,
 }
 
 if set(PROVIDER_DESCRIPTORS) != set(SUPPORTED_PROVIDER_IDS) or set(
@@ -113,6 +134,13 @@ def _string_attr(settings: Settings, attr_name: str | None, default: str = "") -
         return default
     value = getattr(settings, attr_name, default)
     return value if isinstance(value, str) else default
+
+
+def _int_attr(settings: Settings, attr_name: str | None, default: int) -> int:
+    if attr_name is None:
+        return default
+    value = getattr(settings, attr_name, default)
+    return value if isinstance(value, int) else default
 
 
 def _credential_for(descriptor: ProviderDescriptor, settings: Settings) -> str:
@@ -146,9 +174,16 @@ def build_provider_config(
     return ProviderConfig(
         api_key=credential,
         base_url=base_url or descriptor.default_base_url,
-        rate_limit=settings.provider_rate_limit,
-        rate_window=settings.provider_rate_window,
-        max_concurrency=settings.provider_max_concurrency,
+        rate_limit=_int_attr(
+            settings, descriptor.rate_limit_attr, settings.provider_rate_limit
+        ),
+        rate_window=_int_attr(
+            settings, descriptor.rate_window_attr, settings.provider_rate_window
+        ),
+        max_concurrency=_int_attr(
+            settings, descriptor.max_concurrency_attr, settings.provider_max_concurrency
+        ),
+        token_limit=_int_attr(settings, descriptor.token_limit_attr, 0),
         http_read_timeout=settings.http_read_timeout,
         http_write_timeout=settings.http_write_timeout,
         http_connect_timeout=settings.http_connect_timeout,

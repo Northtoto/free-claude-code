@@ -200,3 +200,26 @@ def test_model_router_logs_mapping(settings):
     assert "MODEL MAPPING" in args[0]
     assert args[1] == "claude-2.1"
     assert args[2] == "fallback-model"
+
+
+def test_model_router_normalizes_system_messages(settings):
+    request = MessagesRequest(
+        model="claude-3-opus",
+        system="Top-level system prompt.",
+        messages=[
+            Message(role="system", content="In-history system prompt."),
+            Message(role="user", content="Hello"),
+            Message(role="system", content="Another system prompt."),
+        ],
+        max_tokens=100,
+    )
+    routed = ModelRouter(settings).resolve_messages_request(request)
+
+    assert routed.request.system == (
+        "Top-level system prompt.\n\n"
+        "In-history system prompt.\n\n"
+        "Another system prompt."
+    )
+    assert len(routed.request.messages) == 1
+    assert routed.request.messages[0].role == "user"
+    assert routed.request.messages[0].content == "Hello"

@@ -121,6 +121,63 @@ class Settings(BaseSettings):
     # ==================== OpenCode Zen Config ====================
     opencode_api_key: str = Field(default="", validation_alias="OPENCODE_API_KEY")
 
+    # ==================== Z.AI (Zhipu GLM) Config ====================
+    zai_api_key: str = Field(default="", validation_alias="ZAI_API_KEY")
+    # GLM Coding Plan subscriptions use https://api.z.ai/api/coding/paas/v4;
+    # standard API keys use the default https://api.z.ai/api/paas/v4.
+    zai_base_url: str = Field(default="", validation_alias="ZAI_BASE_URL")
+
+    # ==================== Azure Foundry Config ====================
+    azure_foundry_api_key: str = Field(
+        default="", validation_alias="AZURE_FOUNDRY_API_KEY"
+    )
+    azure_foundry_base_url: str = Field(
+        default="https://milestonnnne.services.ai.azure.com/models",
+        validation_alias="AZURE_FOUNDRY_BASE_URL",
+    )
+    # Maximum chars for the system prompt sent to Azure Foundry.
+    # 0 = no limit.  Set when your Azure deployment has a low TPM quota
+    # and Claude Code's giant system prompt would exceed it.
+    # A value of ~40000 chars ≈ 10 000 tokens is a good starting point
+    # for a 20 000 TPM deployment.
+    max_system_prompt_chars: int = Field(
+        default=0, validation_alias="MAX_SYSTEM_PROMPT_CHARS"
+    )
+    # Set to True to disable all third-party MCP tools (starting with mcp__)
+    # to fit within low-TPM Azure deployments.
+    disable_mcp_tools: bool = Field(default=False, validation_alias="DISABLE_MCP_TOOLS")
+    # Maximum max_tokens allowed for Azure Foundry requests.
+    # Set to 0 to disable capping. Capping is needed because Azure
+    # reserves the full max_tokens limit from the TPM rate limit budget.
+    azure_foundry_max_tokens: int = Field(
+        default=4000, validation_alias="AZURE_FOUNDRY_MAX_TOKENS"
+    )
+    # Per-provider override for the proactive rate limiter (see PROVIDER_RATE_LIMIT below).
+    # Azure AI Foundry serverless deployments often have a much stricter RPM quota than
+    # the generic default, causing retries to exhaust against a real Azure 429
+    # (RateLimitReached) before the proactive limiter engages. Tune to your deployment's
+    # actual quota via the env vars below if this default is still too high/low.
+    azure_foundry_rate_limit: int = Field(
+        default=15, validation_alias="AZURE_FOUNDRY_RATE_LIMIT"
+    )
+    azure_foundry_rate_window: int = Field(
+        default=60, validation_alias="AZURE_FOUNDRY_RATE_WINDOW"
+    )
+    azure_foundry_max_concurrency: int = Field(
+        default=1, validation_alias="AZURE_FOUNDRY_MAX_CONCURRENCY"
+    )
+    # Azure serverless deployments also enforce a tokens-per-minute quota
+    # (observed: 20,000/60s) alongside the request quota. Default keeps ~10%
+    # headroom for token-estimate drift so the proactive throttle engages
+    # before Azure answers 429 RateLimitReached. Set 0 to disable.
+    azure_foundry_token_limit: int = Field(
+        default=18000, validation_alias="AZURE_FOUNDRY_TOKEN_LIMIT"
+    )
+
+    # ==================== Claude Web Config ====================
+    claude_session_key: str = Field(default="", validation_alias="CLAUDE_SESSION_KEY")
+    claude_org_id: str = Field(default="", validation_alias="CLAUDE_ORG_ID")
+
     # ==================== Messaging Platform Selection ====================
     # Valid: "telegram" | "discord" | "none"
     messaging_platform: str = Field(
@@ -173,6 +230,9 @@ class Settings(BaseSettings):
     kimi_proxy: str = Field(default="", validation_alias="KIMI_PROXY")
     wafer_proxy: str = Field(default="", validation_alias="WAFER_PROXY")
     opencode_proxy: str = Field(default="", validation_alias="OPENCODE_PROXY")
+    zai_proxy: str = Field(default="", validation_alias="ZAI_PROXY")
+    azure_foundry_proxy: str = Field(default="", validation_alias="AZURE_FOUNDRY_PROXY")
+    claude_web_proxy: str = Field(default="", validation_alias="CLAUDE_WEB_PROXY")
 
     # ==================== Provider Rate Limiting ====================
     provider_rate_limit: int = Field(default=40, validation_alias="PROVIDER_RATE_LIMIT")

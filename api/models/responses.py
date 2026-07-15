@@ -28,6 +28,7 @@ class ModelsListResponse(BaseModel):
     first_id: str | None
     has_more: bool
     last_id: str | None
+    type: Literal["list"] = "list"
 
 
 class Usage(BaseModel):

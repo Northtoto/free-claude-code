@@ -190,11 +190,11 @@ def test_claude_child_env_targets_current_proxy_config() -> None:
     assert env["PATH"] == "keep"
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9090"
     assert env["ANTHROPIC_AUTH_TOKEN"] == "proxy-token"
+    assert env["ANTHROPIC_API_KEY"] == "proxy-token"
     assert env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "1"
-    assert "ANTHROPIC_API_KEY" not in env
 
 
-def test_claude_child_env_removes_blank_configured_auth_token() -> None:
+def test_claude_child_env_injects_dummy_auth_token() -> None:
     from cli.entrypoints import _claude_child_env
 
     env = _claude_child_env(
@@ -205,8 +205,8 @@ def test_claude_child_env_removes_blank_configured_auth_token() -> None:
         },
     )
 
-    assert "ANTHROPIC_AUTH_TOKEN" not in env
-    assert "ANTHROPIC_API_KEY" not in env
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "fcc-no-auth"
+    assert env["ANTHROPIC_API_KEY"] == "fcc-no-auth"
 
 
 def test_launch_claude_passes_args_and_child_env(
@@ -241,6 +241,7 @@ def test_launch_claude_passes_args_and_child_env(
     assert child_env["ANTHROPIC_AUTH_TOKEN"] == "proxy-token"
     assert child_env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] == "1"
     assert child_env["KEEP_ME"] == "yes"
+    assert "CLAUDE_CONFIG_DIR" in child_env
     register_pid.assert_called_once_with(12345)
     unregister_pid.assert_called_once_with(12345)
 
@@ -311,3 +312,28 @@ def test_launch_claude_unreachable_proxy_exits_with_hint(
     captured = capsys.readouterr()
     assert "http://127.0.0.1:9393" in captured.err
     assert "fcc-server" in captured.err
+
+
+def test_seed_lean_kimi_memory_creates_when_absent(tmp_path):
+    """Seeds CLAUDE.md in the isolated dir with the token-budget guidance."""
+    from cli.entrypoints import _seed_lean_kimi_memory
+
+    _seed_lean_kimi_memory(tmp_path)
+
+    claude_md = tmp_path / "CLAUDE.md"
+    assert claude_md.exists()
+    text = claude_md.read_text(encoding="utf-8")
+    assert "tokens/minute" in text
+    assert "/compact" in text
+
+
+def test_seed_lean_kimi_memory_never_clobbers_existing(tmp_path):
+    """An existing CLAUDE.md (user edits) is left untouched."""
+    from cli.entrypoints import _seed_lean_kimi_memory
+
+    claude_md = tmp_path / "CLAUDE.md"
+    claude_md.write_text("MY CUSTOM MEMORY", encoding="utf-8")
+
+    _seed_lean_kimi_memory(tmp_path)
+
+    assert claude_md.read_text(encoding="utf-8") == "MY CUSTOM MEMORY"

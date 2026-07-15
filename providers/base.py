@@ -22,6 +22,9 @@ class ProviderConfig(BaseModel):
     rate_limit: int | None = None
     rate_window: int = 60
     max_concurrency: int = 5
+    # Tokens-per-window quota budget (0 disables the token-aware proactive
+    # throttle; requests then only face the request-count window).
+    token_limit: int = 0
     http_read_timeout: float = 300.0
     http_write_timeout: float = 10.0
     http_connect_timeout: float = HTTP_CONNECT_TIMEOUT_DEFAULT

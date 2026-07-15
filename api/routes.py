@@ -238,6 +238,37 @@ async def list_models(
     return _build_models_list_response(settings, provider_registry)
 
 
+@router.get("/v1/users/me")
+async def get_users_me(_auth=Depends(require_api_key)):
+    """Mock endpoint to bypass Claude Code API key validation."""
+    return {
+        "type": "user",
+        "id": "user_01mock123456789",
+        "email": "freeclaude@local.host",
+        "name": "Free Claude User",
+        "role": "user",
+    }
+
+
+@router.get("/v1/organizations")
+async def get_organizations(_auth=Depends(require_api_key)):
+    """Mock endpoint to bypass Claude Code organization validation."""
+    return {
+        "type": "list",
+        "data": [
+            {
+                "type": "organization",
+                "id": "org_01mock123456789",
+                "name": "Free Claude Org",
+                "capabilities": ["claude_code"],
+            }
+        ],
+        "has_more": False,
+        "first_id": "org_01mock123456789",
+        "last_id": "org_01mock123456789",
+    }
+
+
 @router.post("/stop")
 async def stop_cli(request: Request, _auth=Depends(require_api_key)):
     """Stop all CLI sessions and pending tasks."""

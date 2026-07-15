@@ -77,6 +77,7 @@ class OpenAIChatTransport(BaseProvider):
             rate_limit=config.rate_limit,
             rate_window=config.rate_window,
             max_concurrency=config.max_concurrency,
+            token_limit=config.token_limit,
         )
         http_client = None
         if config.proxy:
@@ -92,7 +93,7 @@ class OpenAIChatTransport(BaseProvider):
         self._client = AsyncOpenAI(
             api_key=self._api_key,
             base_url=self._base_url,
-            max_retries=0,
+            max_retries=2,
             timeout=httpx.Timeout(
                 config.http_read_timeout,
                 connect=config.http_connect_timeout,
@@ -137,12 +138,17 @@ class OpenAIChatTransport(BaseProvider):
         """Return provider-specific per-tool argument aliases for this request."""
         return {}
 
-    async def _create_stream(self, body: dict) -> tuple[Any, dict]:
+    async def _create_stream(
+        self, body: dict, estimated_tokens: int = 0
+    ) -> tuple[Any, dict]:
         """Create a streaming chat completion, optionally retrying once."""
         try:
             create_body = self._prepare_create_body(body)
             stream = await self._global_rate_limiter.execute_with_retry(
-                self._client.chat.completions.create, **create_body, stream=True
+                self._client.chat.completions.create,
+                estimated_tokens=estimated_tokens,
+                **create_body,
+                stream=True,
             )
             return stream, body
         except Exception as error:
@@ -152,7 +158,10 @@ class OpenAIChatTransport(BaseProvider):
 
             create_retry_body = self._prepare_create_body(retry_body)
             stream = await self._global_rate_limiter.execute_with_retry(
-                self._client.chat.completions.create, **create_retry_body, stream=True
+                self._client.chat.completions.create,
+                estimated_tokens=estimated_tokens,
+                **create_retry_body,
+                stream=True,
             )
             return stream, retry_body
 
@@ -375,9 +384,17 @@ class OpenAIChatTransport(BaseProvider):
         tool_argument_aliases: dict[str, dict[str, str]] = {}
         tool_argument_alias_buffers: dict[int, str] = {}
 
+        # Azure-style TPM quotas reserve prompt + max_tokens at admission, so
+        # the token budget must reserve the same to throttle before a 429.
+        estimated_tokens = input_tokens + int(body.get("max_tokens") or 0)
         async with self._global_rate_limiter.concurrency_slot():
             try:
-                stream, body = await self._create_stream(body)
+                self._global_rate_limiter.raise_if_exceeds_token_budget(
+                    estimated_tokens
+                )
+                stream, body = await self._create_stream(
+                    body, estimated_tokens=estimated_tokens
+                )
                 tool_argument_aliases = self._tool_argument_aliases(body)
                 async for chunk in stream:
                     if getattr(chunk, "usage", None):
@@ -549,15 +566,24 @@ class OpenAIChatTransport(BaseProvider):
             output_tokens = completion
         else:
             output_tokens = sse.estimate_output_tokens()
+        actual_input = input_tokens
         if usage_info and hasattr(usage_info, "prompt_tokens"):
             provider_input = usage_info.prompt_tokens
             if isinstance(provider_input, int):
+                actual_input = provider_input
                 logger.debug(
                     "TOKEN_ESTIMATE: our={} provider={} diff={:+d}",
                     input_tokens,
                     provider_input,
                     provider_input - input_tokens,
                 )
+        # Reconcile the token budget: the reservation covered our input
+        # estimate plus the full max_tokens allowance. Book only spend beyond
+        # it (input-estimate drift) — booking actual output too would double
+        # count what max_tokens already reserved.
+        actual_spend = actual_input + output_tokens
+        if actual_spend > estimated_tokens:
+            self._global_rate_limiter.record_tokens(actual_spend - estimated_tokens)
         trace_event(
             stage="provider",
             event="provider.response.completed",

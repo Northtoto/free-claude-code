@@ -218,7 +218,12 @@ class TestProviderRateLimiter:
 
         with pytest.raises(openai.RateLimitError):
             await limiter.execute_with_retry(
-                fail, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+                fail,
+                max_retries=2,
+                base_delay=0.01,
+                max_delay=0.1,
+                jitter=0,
+                rate_limit_retry_budget=0.05,
             )
 
     @pytest.mark.asyncio
@@ -277,6 +282,424 @@ class TestProviderRateLimiter:
         )
         assert result == "ok"
         assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_honors_retry_after_header(self, monkeypatch):
+        """429 retry delay follows the response's Retry-After header."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise openai.RateLimitError(
+                    "rate limited",
+                    response=Response(
+                        429,
+                        request=Request("POST", "http://x"),
+                        headers={"retry-after": "37"},
+                    ),
+                    body={},
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert call_count == 2
+        # First recorded sleep is the retry delay: the advertised 37s, not
+        # the 0.01s exponential backoff.
+        assert delays[0] == pytest.approx(37.0)
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_final_429_retry_waits_rate_window(
+        self, monkeypatch
+    ):
+        """Without Retry-After, the final 429 retry waits out the full window."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=42)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        def make_429():
+            return openai.RateLimitError(
+                "rate limited",
+                response=Response(429, request=Request("POST", "http://x")),
+                body={},
+            )
+
+        async def always_fail():
+            raise make_429()
+
+        with pytest.raises(openai.RateLimitError):
+            await limiter.execute_with_retry(
+                always_fail, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+            )
+        # First retry keeps short backoff; the final retry escalates to the
+        # limiter's full rate window so the quota can actually reset.
+        assert delays[0] == pytest.approx(0.01)
+        assert max(delays) == pytest.approx(42.0)
+
+    @pytest.mark.parametrize("bad_header", ["soon", "-5"])
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_invalid_retry_after_falls_back(
+        self, monkeypatch, bad_header
+    ):
+        """Unparseable or negative Retry-After falls back to exponential backoff."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise openai.RateLimitError(
+                    "rate limited",
+                    response=Response(
+                        429,
+                        request=Request("POST", "http://x"),
+                        headers={"retry-after": bad_header},
+                    ),
+                    body={},
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert delays[0] == pytest.approx(0.01)
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_tiny_retry_after_keeps_backoff(self, monkeypatch):
+        """A small Retry-After (e.g. Azure Foundry's ``1``) must not shrink backoff."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise openai.RateLimitError(
+                    "rate limited",
+                    response=Response(
+                        429,
+                        request=Request("POST", "http://x"),
+                        headers={"retry-after": "1"},
+                    ),
+                    body={},
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=3, base_delay=8.0, max_delay=60.0, jitter=0
+        )
+        assert result == "ok"
+        # The advertised 1s is a floor, not a ceiling: keep the 8s backoff.
+        assert delays[0] == pytest.approx(8.0)
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_final_429_waits_window_despite_retry_after(
+        self, monkeypatch
+    ):
+        """Even with a (bogus) Retry-After, the final retry waits the full window."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=42)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        def make_429():
+            return openai.RateLimitError(
+                "rate limited",
+                response=Response(
+                    429,
+                    request=Request("POST", "http://x"),
+                    headers={"retry-after": "1"},
+                ),
+                body={},
+            )
+
+        async def always_fail():
+            raise make_429()
+
+        with pytest.raises(openai.RateLimitError):
+            await limiter.execute_with_retry(
+                always_fail, max_retries=2, base_delay=0.01, max_delay=0.1, jitter=0
+            )
+        # Token-per-minute quotas only free on window renewal, regardless of
+        # the header, so the last retry must escalate to the full window.
+        assert max(delays) == pytest.approx(42.0)
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_huge_retry_after_is_capped(self, monkeypatch):
+        """An absurd Retry-After is capped so requests never hang for hours."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        from providers.rate_limit import RETRY_AFTER_MAX_S
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise openai.RateLimitError(
+                    "rate limited",
+                    response=Response(
+                        429,
+                        request=Request("POST", "http://x"),
+                        headers={"retry-after": "9000"},
+                    ),
+                    body={},
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=3, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert delays[0] == pytest.approx(RETRY_AFTER_MAX_S)
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_absorbs_many_429s_until_success(
+        self, monkeypatch
+    ):
+        """429s beyond the old 4-attempt cap are absorbed until success."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=42)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+        # Keep the reactive block out of the way so `delays` records only the
+        # retry schedule, not the follow-up reactive wait echoing it.
+        monkeypatch.setattr(limiter, "set_blocked", lambda *_: None)
+
+        call_count = 0
+
+        async def fail_seven_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 7:
+                raise openai.RateLimitError(
+                    "rate limited",
+                    response=Response(
+                        429,
+                        request=Request("POST", "http://x"),
+                        headers={"retry-after": "1"},
+                    ),
+                    body={},
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_seven_then_ok,
+            max_retries=3,
+            base_delay=0.01,
+            max_delay=0.1,
+            jitter=0,
+        )
+        assert result == "ok"
+        assert call_count == 8
+        # Later retries escalate to full-window waits so each attempt lands
+        # in a fresh token quota window.
+        assert delays[-1] == pytest.approx(42.0)
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_429_budget_exhausted_raises(self, monkeypatch):
+        """A permanent 429 gives up only once the cumulative wait budget is spent."""
+        import asyncio
+
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=42)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+        # Keep the reactive block out of the way so `delays` records only the
+        # retry schedule, not the follow-up reactive wait echoing it.
+        monkeypatch.setattr(limiter, "set_blocked", lambda *_: None)
+
+        async def always_fail():
+            raise openai.RateLimitError(
+                "rate limited",
+                response=Response(429, request=Request("POST", "http://x")),
+                body={},
+            )
+
+        budget = 100.0
+        with pytest.raises(openai.RateLimitError):
+            await limiter.execute_with_retry(
+                always_fail,
+                max_retries=3,
+                base_delay=0.01,
+                max_delay=0.1,
+                jitter=0,
+                rate_limit_retry_budget=budget,
+            )
+        # Waits escalate to the window and keep going past the old 4-attempt
+        # cap, but total planned waiting never exceeds the budget.
+        assert len(delays) > 3
+        assert delays[-1] == pytest.approx(42.0)
+        assert sum(delays) <= budget
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_mixed_429_and_5xx_sequences(self, monkeypatch):
+        """429 and 5xx failures keep independent backoff schedules and bounds."""
+        import openai
+        from httpx import Request, Response
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=42)
+
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+        # Keep the reactive block out of the way so `delays` records only the
+        # retry schedule, not the follow-up reactive wait echoing it.
+        monkeypatch.setattr(limiter, "set_blocked", lambda *_: None)
+
+        def make_429():
+            return openai.RateLimitError(
+                "rate limited",
+                response=Response(429, request=Request("POST", "http://x")),
+                body={},
+            )
+
+        def make_500():
+            return openai.InternalServerError(
+                "unavailable",
+                response=Response(500, request=Request("POST", "http://x")),
+                body={},
+            )
+
+        errors = [make_500(), make_500(), make_429(), make_429(), make_429()]
+
+        async def fail_then_ok():
+            if errors:
+                raise errors.pop(0)
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=3, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        # 5xx failures back off on their own schedule (0.01, 0.02). The first
+        # two 429s stay on their own cheap schedule too, NOT escalated by the
+        # earlier 5xx failures; only the third 429 waits the full rate window.
+        assert delays == pytest.approx([0.01, 0.02, 0.01, 0.02, 42.0])
 
     @pytest.mark.parametrize("status_code", [500, 502, 503, 504])
     @pytest.mark.asyncio
@@ -394,6 +817,129 @@ class TestProviderRateLimiter:
         assert call_count == 1
 
     @pytest.mark.asyncio
+    async def test_execute_with_retry_recovers_from_connection_error(self, monkeypatch):
+        """A transient connection error (e.g. DNS blip) is retried, not surfaced."""
+        import openai
+        from httpx import Request
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        call_count = 0
+
+        async def fail_twice_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                raise openai.APIConnectionError(request=Request("POST", "http://x"))
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_twice_then_ok,
+            max_retries=3,
+            base_delay=0.01,
+            max_delay=0.1,
+            jitter=0,
+        )
+        assert result == "ok"
+        assert call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_connection_error_bounded_by_max_retries(
+        self, monkeypatch
+    ):
+        """A permanent connection error gives up after max_retries, then raises."""
+        import openai
+        from httpx import Request
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        call_count = 0
+
+        async def always_fail():
+            nonlocal call_count
+            call_count += 1
+            raise openai.APIConnectionError(request=Request("POST", "http://x"))
+
+        with pytest.raises(openai.APIConnectionError):
+            await limiter.execute_with_retry(
+                always_fail,
+                max_retries=3,
+                base_delay=0.01,
+                max_delay=0.1,
+                jitter=0,
+            )
+        # Bounded like 5xx: initial attempt + max_retries retries.
+        assert call_count == 4
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_httpx_connect_error_retried(self, monkeypatch):
+        """Raw httpx.ConnectError (native Anthropic path) is also retried."""
+        import httpx
+        from httpx import Request
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter.get_instance(rate_limit=100, rate_window=60)
+
+        real_sleep = asyncio.sleep
+
+        async def record_sleep(delay: float) -> None:
+            await real_sleep(0)
+
+        monkeypatch.setattr("providers.rate_limit.asyncio.sleep", record_sleep)
+
+        call_count = 0
+
+        async def fail_then_ok():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise httpx.ConnectError(
+                    "getaddrinfo failed", request=Request("POST", "http://x")
+                )
+            return "ok"
+
+        result = await limiter.execute_with_retry(
+            fail_then_ok, max_retries=3, base_delay=0.01, max_delay=0.1, jitter=0
+        )
+        assert result == "ok"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_raise_if_exceeds_token_budget_over_limit(self):
+        """A request larger than the whole token budget fails fast."""
+        from providers.exceptions import RequestTooLargeError
+
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter(rate_limit=100, rate_window=60, token_limit=1000)
+        limiter.raise_if_exceeds_token_budget(999)
+        limiter.raise_if_exceeds_token_budget(1000)
+        with pytest.raises(RequestTooLargeError):
+            limiter.raise_if_exceeds_token_budget(1001)
+
+    @pytest.mark.asyncio
+    async def test_raise_if_exceeds_token_budget_noop_without_limit(self):
+        """With no token budget configured, the check never fires."""
+        GlobalRateLimiter.reset_instance()
+        limiter = GlobalRateLimiter(rate_limit=100, rate_window=60)
+        limiter.raise_if_exceeds_token_budget(10_000_000)
+
+    @pytest.mark.asyncio
     async def test_max_concurrency_zero_raises(self):
         """max_concurrency <= 0 raises ValueError."""
         GlobalRateLimiter.reset_instance()
@@ -473,3 +1019,131 @@ class TestProviderRateLimiter:
 
         assert nim.is_blocked() is True
         assert openrouter.is_blocked() is False
+
+
+class TestSlidingWindowTokenBudget:
+    """Tests for core.rate_limit.SlidingWindowTokenBudget."""
+
+    @pytest.mark.asyncio
+    async def test_acquire_within_budget_is_instant(self):
+        from core.rate_limit import SlidingWindowTokenBudget
+
+        budget = SlidingWindowTokenBudget(budget=1000, window=60)
+        waited = await budget.acquire(400)
+        assert waited == 0.0
+        waited = await budget.acquire(600)
+        assert waited == 0.0
+
+    @pytest.mark.asyncio
+    async def test_acquire_over_budget_waits_for_window(self):
+        from core.rate_limit import SlidingWindowTokenBudget
+
+        budget = SlidingWindowTokenBudget(budget=100, window=0.3)
+        await budget.acquire(80)
+        start = time.monotonic()
+        waited = await budget.acquire(50)  # 80+50 > 100 -> must wait ~0.3s
+        elapsed = time.monotonic() - start
+        assert waited > 0
+        assert elapsed >= 0.25
+
+    @pytest.mark.asyncio
+    async def test_record_spend_delays_next_acquire(self):
+        from core.rate_limit import SlidingWindowTokenBudget
+
+        budget = SlidingWindowTokenBudget(budget=100, window=0.3)
+        budget.record(90)  # post-hoc spend fills the window
+        start = time.monotonic()
+        await budget.acquire(50)
+        elapsed = time.monotonic() - start
+        assert elapsed >= 0.25
+
+    @pytest.mark.asyncio
+    async def test_oversized_cost_clamped_to_budget(self):
+        from core.rate_limit import SlidingWindowTokenBudget
+
+        budget = SlidingWindowTokenBudget(budget=100, window=0.3)
+        # A cost larger than the whole budget is admitted against an empty
+        # window instead of blocking forever.
+        waited = await budget.acquire(500)
+        assert waited == 0.0
+
+    @pytest.mark.asyncio
+    async def test_invalid_params_raise(self):
+        from core.rate_limit import SlidingWindowTokenBudget
+
+        with pytest.raises(ValueError, match="budget must be > 0"):
+            SlidingWindowTokenBudget(budget=0, window=60)
+        with pytest.raises(ValueError, match="window must be > 0"):
+            SlidingWindowTokenBudget(budget=100, window=0)
+
+
+class TestGlobalRateLimiterTokenBudget:
+    """Token budget integration on GlobalRateLimiter."""
+
+    @pytest_asyncio.fixture(autouse=True)
+    async def reset_limiter(self):
+        GlobalRateLimiter.reset_instance()
+        yield
+        GlobalRateLimiter.reset_instance()
+
+    @pytest.mark.asyncio
+    async def test_wait_if_blocked_throttles_on_token_budget(self):
+        limiter = GlobalRateLimiter(
+            rate_limit=100, rate_window=0.3, max_concurrency=5, token_limit=100
+        )
+        await limiter.wait_if_blocked(estimated_tokens=80)
+        start = time.monotonic()
+        await limiter.wait_if_blocked(estimated_tokens=50)
+        elapsed = time.monotonic() - start
+        assert elapsed >= 0.25
+
+    @pytest.mark.asyncio
+    async def test_record_tokens_counts_against_budget(self):
+        limiter = GlobalRateLimiter(
+            rate_limit=100, rate_window=0.3, max_concurrency=5, token_limit=100
+        )
+        limiter.record_tokens(90)
+        start = time.monotonic()
+        await limiter.wait_if_blocked(estimated_tokens=50)
+        elapsed = time.monotonic() - start
+        assert elapsed >= 0.25
+
+    @pytest.mark.asyncio
+    async def test_token_limit_zero_disables_throttle(self):
+        limiter = GlobalRateLimiter(
+            rate_limit=100, rate_window=0.3, max_concurrency=5, token_limit=0
+        )
+        limiter.record_tokens(10_000)  # no-op without a budget
+        start = time.monotonic()
+        await limiter.wait_if_blocked(estimated_tokens=10_000)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.2
+
+    @pytest.mark.asyncio
+    async def test_scoped_instance_rebuilds_on_token_limit_change(self):
+        first = GlobalRateLimiter.get_scoped_instance(
+            "azure_foundry", rate_limit=15, rate_window=60, token_limit=0
+        )
+        second = GlobalRateLimiter.get_scoped_instance(
+            "azure_foundry", rate_limit=15, rate_window=60, token_limit=18000
+        )
+        assert first is not second
+        third = GlobalRateLimiter.get_scoped_instance(
+            "azure_foundry", rate_limit=15, rate_window=60, token_limit=18000
+        )
+        assert second is third
+
+    @pytest.mark.asyncio
+    async def test_execute_with_retry_reserves_estimated_tokens(self):
+        limiter = GlobalRateLimiter(
+            rate_limit=100, rate_window=0.3, max_concurrency=5, token_limit=100
+        )
+
+        async def ok():
+            return "ok"
+
+        await limiter.execute_with_retry(ok, estimated_tokens=80)
+        start = time.monotonic()
+        await limiter.execute_with_retry(ok, estimated_tokens=50)
+        elapsed = time.monotonic() - start
+        assert elapsed >= 0.25

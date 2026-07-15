@@ -111,3 +111,41 @@ async def test_nim_stream_openai_5xx_exhausted_emits_user_message(
         assert expect_substr in blob.lower()
     finally:
         GlobalRateLimiter.reset_instance()
+
+
+@pytest.mark.asyncio
+async def test_oversized_request_fails_fast_without_upstream_call():
+    """A request bigger than the token budget errors instantly, no upstream call."""
+    GlobalRateLimiter.reset_instance()
+    try:
+        config = ProviderConfig(
+            api_key="test_key",
+            base_url="https://test.api.nvidia.com/v1",
+            rate_limit=100,
+            rate_window=60,
+            token_limit=1000,
+            http_read_timeout=600.0,
+            http_write_timeout=15.0,
+            http_connect_timeout=5.0,
+        )
+        provider = NvidiaNimProvider(config, nim_settings=NimSettings())
+        req = MockRequest()
+
+        with (
+            patch.object(
+                provider._client.chat.completions,
+                "create",
+                new_callable=AsyncMock,
+            ) as mock_create,
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            events = [
+                e async for e in provider.stream_response(req, input_tokens=50_000)
+            ]
+
+        # Upstream is never called; the client gets an instant, clear error.
+        assert mock_create.await_count == 0
+        joined = "".join(events)
+        assert "tokens/min" in joined
+    finally:
+        GlobalRateLimiter.reset_instance()

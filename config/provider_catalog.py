@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-TransportType = Literal["openai_chat", "anthropic_messages"]
+TransportType = Literal["openai_chat", "anthropic_messages", "claude_web"]
 
 # Default upstream base URLs (also re-exported via :mod:`providers.defaults`)
 NVIDIA_NIM_DEFAULT_BASE = "https://integrate.api.nvidia.com/v1"
@@ -24,6 +24,9 @@ LMSTUDIO_DEFAULT_BASE = "http://localhost:1234/v1"
 LLAMACPP_DEFAULT_BASE = "http://localhost:8080/v1"
 OLLAMA_DEFAULT_BASE = "http://localhost:11434"
 OPENCODE_DEFAULT_BASE = "https://opencode.ai/zen/v1"
+ZAI_DEFAULT_BASE = "https://api.z.ai/api/paas/v4"
+AZURE_FOUNDRY_DEFAULT_BASE = "https://milestonnnne.services.ai.azure.com/models"
+CLAUDE_WEB_DEFAULT_BASE = "https://claude.ai"
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +43,10 @@ class ProviderDescriptor:
     default_base_url: str | None = None
     base_url_attr: str | None = None
     proxy_attr: str | None = None
+    rate_limit_attr: str | None = None
+    rate_window_attr: str | None = None
+    max_concurrency_attr: str | None = None
+    token_limit_attr: str | None = None
 
 
 PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
@@ -134,6 +141,40 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
         default_base_url=OPENCODE_DEFAULT_BASE,
         proxy_attr="opencode_proxy",
         capabilities=("chat", "streaming", "tools", "thinking", "rate_limit"),
+    ),
+    "zai": ProviderDescriptor(
+        provider_id="zai",
+        transport_type="openai_chat",
+        credential_env="ZAI_API_KEY",
+        credential_url="https://z.ai/manage-apikey/apikey-list",
+        credential_attr="zai_api_key",
+        default_base_url=ZAI_DEFAULT_BASE,
+        base_url_attr="zai_base_url",
+        proxy_attr="zai_proxy",
+        capabilities=("chat", "streaming", "tools", "thinking", "rate_limit"),
+    ),
+    "azure_foundry": ProviderDescriptor(
+        provider_id="azure_foundry",
+        transport_type="openai_chat",
+        credential_env="AZURE_FOUNDRY_API_KEY",
+        credential_attr="azure_foundry_api_key",
+        default_base_url=AZURE_FOUNDRY_DEFAULT_BASE,
+        base_url_attr="azure_foundry_base_url",
+        proxy_attr="azure_foundry_proxy",
+        rate_limit_attr="azure_foundry_rate_limit",
+        rate_window_attr="azure_foundry_rate_window",
+        max_concurrency_attr="azure_foundry_max_concurrency",
+        token_limit_attr="azure_foundry_token_limit",
+        capabilities=("chat", "streaming", "tools", "thinking", "rate_limit"),
+    ),
+    "claude_web": ProviderDescriptor(
+        provider_id="claude_web",
+        transport_type="claude_web",
+        credential_env="CLAUDE_SESSION_KEY",
+        credential_attr="claude_session_key",
+        default_base_url=CLAUDE_WEB_DEFAULT_BASE,
+        proxy_attr="claude_web_proxy",
+        capabilities=("chat", "streaming", "tools", "thinking"),
     ),
 }
 

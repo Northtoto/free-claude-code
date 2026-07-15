@@ -6,6 +6,7 @@ import pytest
 
 from config.nim import NimSettings
 from config.provider_ids import SUPPORTED_PROVIDER_IDS
+from providers.claude_web import ClaudeWebProvider
 from providers.deepseek import DeepSeekProvider
 from providers.exceptions import UnknownProviderTypeError
 from providers.llamacpp import LlamaCppProvider
@@ -17,9 +18,11 @@ from providers.opencode import OpenCodeProvider
 from providers.registry import (
     PROVIDER_DESCRIPTORS,
     ProviderRegistry,
+    build_provider_config,
     create_provider,
 )
 from providers.wafer import WaferProvider
+from providers.zai import ZaiProvider
 
 
 def _make_settings(**overrides):
@@ -31,6 +34,9 @@ def _make_settings(**overrides):
     mock.deepseek_api_key = "test_deepseek_key"
     mock.wafer_api_key = "test_wafer_key"
     mock.opencode_api_key = "test_opencode_key"
+    mock.zai_api_key = "test_zai_key"
+    mock.claude_session_key = "test_claude_session_key"
+    mock.claude_org_id = ""
     mock.lm_studio_base_url = "http://localhost:1234/v1"
     mock.llamacpp_base_url = "http://localhost:8080/v1"
     mock.ollama_base_url = "http://localhost:11434"
@@ -41,6 +47,9 @@ def _make_settings(**overrides):
     mock.kimi_proxy = ""
     mock.wafer_proxy = ""
     mock.opencode_proxy = ""
+    mock.zai_proxy = ""
+    mock.zai_base_url = ""
+    mock.claude_web_proxy = ""
     mock.provider_rate_limit = 40
     mock.provider_rate_window = 60
     mock.provider_max_concurrency = 5
@@ -74,7 +83,11 @@ def test_descriptors_cover_advertised_provider_ids():
     assert set(PROVIDER_DESCRIPTORS) == set(SUPPORTED_PROVIDER_IDS)
     for descriptor in PROVIDER_DESCRIPTORS.values():
         assert descriptor.provider_id
-        assert descriptor.transport_type in {"openai_chat", "anthropic_messages"}
+        assert descriptor.transport_type in {
+            "openai_chat",
+            "anthropic_messages",
+            "claude_web",
+        }
         assert descriptor.capabilities
 
 
@@ -103,6 +116,8 @@ def test_create_provider_instantiates_each_builtin():
         "ollama": OllamaProvider,
         "wafer": WaferProvider,
         "opencode": OpenCodeProvider,
+        "zai": ZaiProvider,
+        "claude_web": ClaudeWebProvider,
     }
 
     with (
@@ -127,6 +142,52 @@ def test_provider_registry_caches_by_provider_id():
 def test_unknown_provider_raises_unknown_provider_type_error():
     with pytest.raises(UnknownProviderTypeError, match="Unknown provider_type"):
         create_provider("unknown", _make_settings())
+
+
+def test_azure_foundry_uses_its_own_rate_limit_settings():
+    """azure_foundry has rate_limit_attr/rate_window_attr/max_concurrency_attr wired
+    to its own settings fields, so it must not fall back to the generic
+    provider_rate_limit/provider_rate_window/provider_max_concurrency values."""
+    settings = _make_settings(
+        azure_foundry_api_key="test_azure_foundry_key",
+        azure_foundry_rate_limit=7,
+        azure_foundry_rate_window=45,
+        azure_foundry_max_concurrency=2,
+    )
+    descriptor = PROVIDER_DESCRIPTORS["azure_foundry"]
+
+    config = build_provider_config(descriptor, settings)
+
+    assert config.rate_limit == 7
+    assert config.rate_window == 45
+    assert config.max_concurrency == 2
+    # Sanity: distinctive values differ from the generic defaults used elsewhere.
+    assert config.rate_limit != settings.provider_rate_limit
+    assert config.rate_window != settings.provider_rate_window
+    assert config.max_concurrency != settings.provider_max_concurrency
+
+
+@pytest.mark.parametrize("provider_id", ["kimi", "nvidia_nim"])
+def test_other_providers_fall_back_to_generic_rate_limit_settings(provider_id):
+    """Providers without rate_limit_attr/rate_window_attr/max_concurrency_attr set
+    must keep resolving to the generic provider_* settings, even when
+    azure_foundry-specific overrides are present with different values."""
+    settings = _make_settings(
+        kimi_api_key="test_kimi_key",
+        azure_foundry_rate_limit=7,
+        azure_foundry_rate_window=45,
+        azure_foundry_max_concurrency=2,
+    )
+    descriptor = PROVIDER_DESCRIPTORS[provider_id]
+    assert descriptor.rate_limit_attr is None
+    assert descriptor.rate_window_attr is None
+    assert descriptor.max_concurrency_attr is None
+
+    config = build_provider_config(descriptor, settings)
+
+    assert config.rate_limit == settings.provider_rate_limit
+    assert config.rate_window == settings.provider_rate_window
+    assert config.max_concurrency == settings.provider_max_concurrency
 
 
 @pytest.mark.asyncio
